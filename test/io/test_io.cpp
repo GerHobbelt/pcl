@@ -48,8 +48,11 @@
 #include <pcl/io/ply_io.h>
 #include <pcl/io/ascii_io.h>
 #include <pcl/io/obj_io.h>
+#include <pcl/io/lzf.h>
+#include <pcl/io/lzf_image_io.h>
 #include <pcl/PolygonMesh.h>
 #include <cstdint>
+#include <cstring> // for memcpy
 #include <fstream>
 #include <iomanip> // for setprecision
 #include <limits>
@@ -1674,6 +1677,112 @@ TEST (PCL, LZFInMem)
     EXPECT_EQ (cloud2[i].normal_z, cloud[i].normal_z);
     EXPECT_EQ (cloud2[i].rgb, cloud[i].rgb);
   }
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+TEST (PCL, LZFBinaryCompressedCorruptedSize)
+{
+  // A binary_compressed PCD stores the uncompressed size in its body header. The
+  // reader must not trust that value against the geometry taken from the header
+  // fields: a file that decompresses to fewer bytes than width * height * point
+  // size used to make the planar unpack loop read past the decompressed buffer
+  // and write past cloud.data. The reader should reject it instead.
+  PointCloud<PointXYZ> cloud;
+  cloud.width  = 100;
+  cloud.height = 1;
+  cloud.resize (cloud.width * cloud.height);
+  cloud.is_dense = true;
+  for (auto &point : cloud)
+  {
+    point.x = 1.0f; point.y = 2.0f; point.z = 3.0f;
+  }
+
+  pcl::PCLPointCloud2 blob;
+  pcl::toPCLPointCloud2 (cloud, blob);
+
+  std::ostringstream oss;
+  PCDWriter writer;
+  ASSERT_EQ (writer.writeBinaryCompressed (oss, blob), 0);
+  const std::string pcd_str = oss.str ();
+
+  Eigen::Vector4f origin;
+  Eigen::Quaternionf orientation;
+  int pcd_version = -1;
+  int data_type = -1;
+  unsigned int data_idx = 0;
+  std::istringstream iss (pcd_str, std::ios::binary);
+  PCDReader reader;
+  pcl::PCLPointCloud2 blob2;
+  ASSERT_EQ (reader.readHeader (iss, blob2, origin, orientation, pcd_version, data_type, data_idx), 0);
+  ASSERT_EQ (data_type, 2);
+
+  // Keep the parsed header, but replace the body with a short, self-consistent
+  // compressed block: an lzf literal run of 12 bytes (one point) that advertises
+  // uncompressed_size = 12 while the header still describes 100 points.
+  std::string corrupted = pcd_str.substr (0, data_idx);
+  const std::uint32_t compressed_size = 13;   // 1 control byte + 12 literal bytes
+  const std::uint32_t uncompressed_size = 12; // one XYZ point, not 100
+  corrupted.append (reinterpret_cast<const char*> (&compressed_size), 4);
+  corrupted.append (reinterpret_cast<const char*> (&uncompressed_size), 4);
+  corrupted.push_back (static_cast<char> (0x0b)); // literal run of (0x0b + 1) = 12 bytes
+  corrupted.append (12, '\0');
+
+  const auto *data = reinterpret_cast<const unsigned char *> (corrupted.data ());
+  EXPECT_EQ (reader.readBodyBinary (data, blob2, pcd_version, true, data_idx), -1);
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+TEST (PCL, LZFImageWrappedDimensions)
+{
+  // The PCLZF header stores the image width and height as 32 bit values. Their
+  // product must not wrap when it is checked against the uncompressed size: with
+  // 65537 x 65536 the 32 bit product is 65536, so a payload sized for 65536 pixels
+  // used to pass the check while the readers walked the full width and height.
+  const std::uint32_t width = 65537, height = 65536;
+  const auto write_pclzf = [&] (const std::string &filename, const std::string &type,
+                                const std::uint32_t uncompressed_size)
+  {
+    std::vector<char> raw (uncompressed_size, 1);
+    std::vector<char> compressed (uncompressed_size * 2);
+    const std::uint32_t compressed_size = pcl::lzfCompress (
+        raw.data (), uncompressed_size, compressed.data (),
+        static_cast<std::uint32_t> (compressed.size ()));
+    ASSERT_GT (compressed_size, 0u);
+
+    char header[37] = {};
+    memcpy (&header[0], "PCLZF", 5);
+    memcpy (&header[5], &width, sizeof (width));
+    memcpy (&header[9], &height, sizeof (height));
+    memcpy (&header[13], type.data (), type.size ());
+    memcpy (&header[29], &compressed_size, sizeof (compressed_size));
+    memcpy (&header[33], &uncompressed_size, sizeof (uncompressed_size));
+
+    std::ofstream fs (filename, std::ios::binary);
+    fs.write (header, sizeof (header));
+    fs.write (compressed.data (), compressed_size);
+  };
+
+  write_pclzf ("test_lzf_depth.pclzf", "depth16", 65536 * 2);
+  write_pclzf ("test_lzf_rgb.pclzf", "rgb24", 65536 * 3);
+  write_pclzf ("test_lzf_yuv.pclzf", "yuv422", 65536 * 2);
+  write_pclzf ("test_lzf_bayer.pclzf", "bayer8", 65536);
+
+  PointCloud<PointXYZ> depth_cloud;
+  pcl::io::LZFDepth16ImageReader depth_reader;
+  EXPECT_FALSE (depth_reader.read ("test_lzf_depth.pclzf", depth_cloud));
+
+  PointCloud<PointXYZRGBA> cloud;
+  pcl::io::LZFRGB24ImageReader rgb_reader;
+  EXPECT_FALSE (rgb_reader.read ("test_lzf_rgb.pclzf", cloud));
+  pcl::io::LZFYUV422ImageReader yuv_reader;
+  EXPECT_FALSE (yuv_reader.read ("test_lzf_yuv.pclzf", cloud));
+  pcl::io::LZFBayer8ImageReader bayer_reader;
+  EXPECT_FALSE (bayer_reader.read ("test_lzf_bayer.pclzf", cloud));
+
+  remove ("test_lzf_depth.pclzf");
+  remove ("test_lzf_rgb.pclzf");
+  remove ("test_lzf_yuv.pclzf");
+  remove ("test_lzf_bayer.pclzf");
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////
